@@ -1,217 +1,619 @@
+
 <?php
-/////////////////////////////////////////////
-// メール受信時に起動する PHP ファイル
-// - メール内容を解析し DB に登録
-/////////////////////////////////////////////
 
-require_once("DB.php");             // DB 接続情報の読み込み
-require_once 'Mail/mimeDecode.php'; // PEAR Mail/mimeDecode 読み込み
-require_once 'Mail/mime.php';       // PEAR Mail/mime 読み込み
-
-// 変数定義
-$MailBody = "";
+declare(strict_types=1);
 
 /**
- * メールデータを解析する
- * @param $mailTxt メールデータ
- * @return 解析結果オブジェクト
+ * Mercari Mail Processor
+ *
+ * メルカリのメールを解析し、注文・在庫・売上・履歴を更新する。
+ *
+ * 処理対象:
+ * - 購入
+ * - 取引完了
+ * - キャンセル
  */
 
-// 標準入力からメールデータを取得
-$mailTxt = file_get_contents("php://stdin");
+require_once __DIR__ . '/DB.php';
+require_once 'Mail/mimeDecode.php';
 
-// Mail_mimeDecode 用パラメータ
-$params = [];
-$params['include_bodies'] = true;  // メール本文を返却
-$params['decode_bodies']  = true;  // 本文をデコード
-$params['decode_headers'] = true;  // ヘッダーをデコード
-$params['crlf'] = "\r\n";          // 改行コード
-$params['input'] = $mailTxt;       // メール本文
+// ==================================================
+// Configuration
+// ==================================================
 
-// メール解析
-$structure = Mail_mimeDecode::decode($params);
+const KIND_PURCHASE = 1;
+const KIND_COMPLETE = 2;
+const KIND_CANCEL   = 3;
 
-/////////////////////////////////////////////////////////
-// メールアドレス・件名取得
-/////////////////////////////////////////////////////////
-$myMail = mb_convert_encoding(
-    mb_decode_mimeheader($structure->headers['from']),
-    'UTF-8',
-    'ISO-2022-JP'
-);
+const SITE_MERCARI = 'メルカリ';
 
-$diary_subject = mb_convert_encoding(
-    $structure->headers['subject'] ?? '--',
-    'UTF-8',
-    'ISO-2022-JP'
-);
+/**
+ * 許可する送信元ドメイン。
+ *
+ * Gmail転送を利用する場合は、実際のFromヘッダーを確認して設定する。
+ * 空配列は送信元検証を無効にするため、本番環境では推奨しない。
+ */
+const ALLOWED_SENDER_DOMAINS = [
+    'mercari.jp',
+];
 
-/////////////////////////////////////////////////////////
-// メール本文取得
-/////////////////////////////////////////////////////////
-switch (strtolower($structure->ctype_primary)) {
-    case "text": // シングルパート (テキストのみ)
-        // Gmail 判定
-        if (strpos($myMail, "@gmail.com") === false) {
-            $diary_body = mb_convert_encoding($structure->body, 'UTF-8', 'ISO-2022-JP');
-        } else {
-            $diary_body = $structure->body;
+// ==================================================
+// Exceptions
+// ==================================================
+
+final class MailProcessingException extends RuntimeException
+{
+}
+
+// ==================================================
+// Mail Parser
+// ==================================================
+
+/**
+ * メールを解析する。
+ */
+function parseMail(string $rawMail): object
+{
+    $params = [
+        'include_bodies' => true,
+        'decode_bodies'  => true,
+        'decode_headers' => true,
+        'crlf'           => "\r\n",
+        'input'          => $rawMail,
+    ];
+
+    $structure = Mail_mimeDecode::decode($params);
+
+    if (!is_object($structure)) {
+        throw new MailProcessingException('メールの解析に失敗しました。');
+    }
+
+    return $structure;
+}
+
+/**
+ * Fromヘッダーからメールアドレスを取得する。
+ */
+function getSenderAddress(object $structure): string
+{
+    $from = $structure->headers['from'] ?? '';
+
+    if (!is_string($from) || $from === '') {
+        throw new MailProcessingException('送信元情報がありません。');
+    }
+
+    $from = mb_decode_mimeheader($from);
+
+    if (preg_match('/<\s*([^<>]+)\s*>/', $from, $matches)) {
+        $address = trim($matches[1]);
+    } else {
+        $address = trim($from);
+    }
+
+    if (filter_var($address, FILTER_VALIDATE_EMAIL) === false) {
+        throw new MailProcessingException('送信元メールアドレスが不正です。');
+    }
+
+    return strtolower($address);
+}
+
+/**
+ * 送信元ドメインを検証する。
+ */
+function isAllowedSender(string $sender): bool
+{
+    if (ALLOWED_SENDER_DOMAINS === []) {
+        return false;
+    }
+
+    $domain = substr(strrchr($sender, '@'), 1);
+
+    foreach (ALLOWED_SENDER_DOMAINS as $allowedDomain) {
+        if (strcasecmp($domain, $allowedDomain) === 0) {
+            return true;
         }
-        break;
+    }
 
-    case "multipart": // マルチパート (画像付きなど)
-        foreach ($structure->parts as $part) {
-            if (strtolower($part->ctype_primary) === "text") {
-                if (strpos($myMail, "@gmail.com") === false) {
-                    $diary_body = mb_convert_encoding($part->body, 'UTF-8', 'ISO-2022-JP');
-                } else {
-                    $diary_body = $part->body;
-                }
+    return false;
+}
+
+/**
+ * MIMEパートの本文をUTF-8に変換する。
+ */
+function convertBodyToUtf8(object $part): string
+{
+    $body = $part->body ?? '';
+
+    if (!is_string($body)) {
+        return '';
+    }
+
+    $charset = $part->ctype_parameters['charset'] ?? 'ISO-2022-JP';
+
+    if (!is_string($charset) || $charset === '') {
+        $charset = 'ISO-2022-JP';
+    }
+
+    $converted = mb_convert_encoding($body, 'UTF-8', $charset);
+
+    if (!mb_check_encoding($converted, 'UTF-8')) {
+        throw new MailProcessingException('メール本文の文字コード変換に失敗しました。');
+    }
+
+    return $converted;
+}
+
+/**
+ * MIME構造からテキスト本文を再帰的に取得する。
+ */
+function extractTextPart(object $structure): string
+{
+    $primary = strtolower($structure->ctype_primary ?? '');
+    $secondary = strtolower($structure->ctype_secondary ?? '');
+
+    if ($primary === 'text' && $secondary === 'plain') {
+        return convertBodyToUtf8($structure);
+    }
+
+    if ($primary !== 'multipart') {
+        return '';
+    }
+
+    $parts = $structure->parts ?? [];
+
+    foreach ($parts as $part) {
+        if (!is_object($part)) {
+            continue;
+        }
+
+        $text = extractTextPart($part);
+
+        if ($text !== '') {
+            return $text;
+        }
+    }
+
+    return '';
+}
+
+/**
+ * メール本文を取得する。
+ */
+function extractMailBody(object $structure): string
+{
+    $body = extractTextPart($structure);
+
+    if ($body === '') {
+        throw new MailProcessingException('テキスト形式のメール本文がありません。');
+    }
+
+    return $body;
+}
+
+// ==================================================
+// Body Parser
+// ==================================================
+
+/**
+ * メール本文から商品情報・取引情報を抽出する。
+ *
+ * @return array{
+ *     site_name: ?string,
+ *     mid: ?string,
+ *     item_name: ?string,
+ *     item_id: ?string,
+ *     item_price: ?string,
+ *     buyer_name: ?string,
+ *     kind: ?int
+ * }
+ */
+function parseBody(string $body): array
+{
+    $info = [
+        'site_name'  => null,
+        'mid'        => null,
+        'item_name'  => null,
+        'item_id'    => null,
+        'item_price' => null,
+        'buyer_name' => null,
+        'kind'       => null,
+    ];
+
+    $lines = preg_split('/\r\n|\r|\n/', $body);
+
+    foreach ($lines as $rawLine) {
+        $line = trim($rawLine);
+
+        if ($line === '') {
+            continue;
+        }
+
+        // サイト名
+        if (str_contains($line, 'メルカリ')) {
+            $info['site_name'] = SITE_MERCARI;
+        }
+
+        // 商品ID
+        if (preg_match('/^商品ID\s*[:：]\s*(.+)$/u', $line, $matches)) {
+            $info['mid'] = trim($matches[1]);
+        }
+
+        // 商品名
+        if (preg_match('/^商品名\s*[:：]\s*(.+)$/u', $line, $matches)) {
+            $info['item_name'] = trim($matches[1]);
+
+            // 商品名末尾の【123456】から商品IDを取得
+            if (preg_match('/【(\d{6})】\s*$/u', $info['item_name'], $idMatches)) {
+                $info['item_id'] = $idMatches[1];
             }
-            break; // 最初のテキストパートのみ使用
         }
-        break;
 
-    default:
-        $diary_body = "nofile"; // 本文なし
-        break;
+        // 商品価格
+        if (preg_match('/^商品価格\s*[:：]\s*([\d,]+)\s*円?$/u', $line, $matches)) {
+            $info['item_price'] = str_replace(',', '', $matches[1]);
+        }
+
+        // 購入メール
+        if (
+            str_contains($line, '下記の商品を')
+            && str_contains($line, 'さんが購入しました。')
+        ) {
+            $buyer = str_replace(
+                ['下記の商品を', 'さんが購入しました。'],
+                '',
+                $line
+            );
+
+            $info['buyer_name'] = trim($buyer);
+            $info['kind'] = KIND_PURCHASE;
+        }
+
+        // 取引完了メール
+        if (str_contains($line, '下記の商品の取引が完了')) {
+            $info['kind'] = KIND_COMPLETE;
+        }
+
+        // キャンセルメール
+        if (str_contains($line, 'キャンセル申請成立')) {
+            $info['kind'] = KIND_CANCEL;
+        }
+    }
+
+    return $info;
 }
 
-/////////////////////////////////////////////////////////
-// メール本文を解析して必要情報を抽出
-/////////////////////////////////////////////////////////
-$array = explode("\n", $diary_body);
-for ($i = 0; $i < count($array); $i++) {
-    // 余分な空白削除
-    $MailBody = trim($array[$i]);
-
-    // サイト名判定
-    if (strpos($array[$i], "メルカリ") !== false) {
-        $site_name = "メルカリ";
+/**
+ * 抽出した情報を検証する。
+ */
+function validateMailInfo(array $info): void
+{
+    if ($info['site_name'] !== SITE_MERCARI) {
+        throw new MailProcessingException('対象サイトのメールではありません。');
     }
 
-    // 商品ID抽出
-    if (strpos($array[$i], "商品ID") !== false) {
-        $mid = str_replace('商品ID : ', '', $MailBody);
+    if (empty($info['mid'])) {
+        throw new MailProcessingException('取引IDを取得できませんでした。');
     }
 
-    // 商品名抽出
-    if (strpos($array[$i], "商品名") !== false) {
-        $item_name = str_replace('商品名 : ', '', $MailBody);
-        $item_id = str_replace('】', '', mb_substr($item_name, -7));
+    if (!in_array($info['kind'], [
+        KIND_PURCHASE,
+        KIND_COMPLETE,
+        KIND_CANCEL,
+    ], true)) {
+        throw new MailProcessingException('メールの種類を判定できませんでした。');
     }
 
-    // 商品価格抽出
-    if (strpos($array[$i], "商品価格") !== false) {
-        $item_price = str_replace(['商品価格 : ', '円'], '', $MailBody);
-    }
-
-    /////////////////////////////////////////////////////////
-    // 購入メール解析
-    /////////////////////////////////////////////////////////
-    if (strpos($array[$i], "下記の商品を") !== false &&
-        strpos($array[$i], "さんが購入しました。") !== false
+    if (
+        $info['kind'] === KIND_PURCHASE
+        && (
+            empty($info['item_id'])
+            || empty($info['item_name'])
+            || $info['item_price'] === null
+            || empty($info['buyer_name'])
+        )
     ) {
-        $buyer_name = str_replace(['下記の商品を', 'さんが購入しました。'], '', $MailBody);
-        $status = 0; // 購入
-        $kind = 1;   // 未到着
-    }
-
-    /////////////////////////////////////////////////////////
-    // 取引完了メール解析
-    /////////////////////////////////////////////////////////
-    if (strpos($array[$i], "下記の商品の取引が完了") !== false) {
-        $kind = 2; // 到着済み
-    }
-
-    /////////////////////////////////////////////////////////
-    // 取引キャンセルメール解析
-    /////////////////////////////////////////////////////////
-    if (strpos($array[$i], "キャンセル申請成立") !== false) {
-        $kind = 3; // 返品
+        throw new MailProcessingException('購入メールの必須項目が不足しています。');
     }
 }
 
-/////////////////////////////////////////////////////////
-// DB処理
-/////////////////////////////////////////////////////////
-try {
-    $pdo = db("mercari");
+// ==================================================
+// Database
+// ==================================================
 
-    // 返品メール処理
-    if ($kind == 3 && $site_name == "メルカリ") {
-        $pdo->beginTransaction();
-        $stmt = $pdo->prepare("UPDATE mercaris SET shorikubun = 3 WHERE mid = :mid");
-        $stmt->bindParam(':mid', $mid);
-        $stmt->execute();
+/**
+ * 購入処理。
+ *
+ * 注文登録・在庫減算・売上加算・履歴登録を
+ * 1つのトランザクションで実行する。
+ */
+function handlePurchase(PDO $pdo, array $info): void
+{
+    // 注文の重複登録を防止
+    $stmt = $pdo->prepare(
+        'INSERT INTO mercaris
+            (mid, item_id, item_name, item_price, buyer_name, shorikubun, created_at)
+         VALUES
+            (:mid, :item_id, :item_name, :item_price, :buyer_name, :kind, CURRENT_TIMESTAMP)'
+    );
 
-        // 在庫調整
-        $stmt = $pdo->prepare("UPDATE items SET stock = stock+1 WHERE item_id = :item_id");
-        $stmt->bindParam(':item_id', $item_id);
-        $stmt->execute();
+    try {
+        $stmt->execute([
+            ':mid'        => $info['mid'],
+            ':item_id'    => $info['item_id'],
+            ':item_name'  => $info['item_name'],
+            ':item_price' => $info['item_price'],
+            ':buyer_name' => $info['buyer_name'],
+            ':kind'       => KIND_PURCHASE,
+        ]);
+    } catch (PDOException $e) {
+        // UNIQUE制約による重複登録の場合は正常終了扱い
+        if ($e->getCode() === '23000') {
+            return;
+        }
+
+        throw $e;
     }
 
-    // 取引完了メール処理
-    if ($kind == 2 && $site_name == "メルカリ") {
-        $pdo->beginTransaction();
-        $stmt = $pdo->prepare("UPDATE mercaris SET shorikubun = 2 WHERE mid = :mid");
-        $stmt->bindParam(':mid', $mid);
-        $stmt->execute();
+    // 在庫を減算（在庫がない場合は処理全体を中止）
+    $stmt = $pdo->prepare(
+        'UPDATE items
+         SET stock = stock - 1
+         WHERE item_id = :item_id
+           AND stock > 0'
+    );
+
+    $stmt->execute([
+        ':item_id' => $info['item_id'],
+    ]);
+
+    if ($stmt->rowCount() !== 1) {
+        throw new MailProcessingException(
+            '在庫が不足しているか、商品が存在しません。'
+        );
     }
 
-    // 購入メール処理
-    if ($kind == 1 && $site_name == "メルカリ") {
-        $pdo->beginTransaction();
-        $stmt = $pdo->prepare("
-            INSERT INTO mercaris (mid, item_name, item_price, buyer_name, shorikubun, created_at)
-            VALUES (:mid, :item_name, :item_price, :buyer_name, :shorikubun, CURRENT_TIMESTAMP)
-        ");
-        $stmt->bindParam(':mid', $mid);
-        $stmt->bindParam(':item_name', $item_name);
-        $stmt->bindParam(':item_price', $item_price);
-        $stmt->bindParam(':buyer_name', $buyer_name);
-        $stmt->bindParam(':shorikubun', $kind);
-        $stmt->execute();
+    // 売上数を加算
+    $stmt = $pdo->prepare(
+        'UPDATE solds
+         SET sold_count = sold_count + 1
+         WHERE item_id = :item_id'
+    );
 
-        // 在庫調整
-        $stmt = $pdo->prepare("UPDATE items SET stock = stock-1 WHERE item_id = :item_id");
-        $stmt->bindParam(':item_id', $item_id);
-        $stmt->execute();
+    $stmt->execute([
+        ':item_id' => $info['item_id'],
+    ]);
 
-        // 売上更新
-        $stmt = $pdo->prepare("UPDATE solds SET sold_count = sold_count+1 WHERE item_id = :item_id");
-        $stmt->bindParam(':item_id', $item_id);
-        $stmt->execute();
+    if ($stmt->rowCount() !== 1) {
+        throw new MailProcessingException('売上情報を更新できませんでした。');
+    }
 
-        // 履歴テーブル用に在庫取得
-        $stmt = $pdo->prepare("SELECT * FROM items WHERE item_id = :item_id");
-        $stmt->bindParam(':item_id', $item_id);
-        $stmt->execute();
-        $data = $stmt->fetch();
-        $stock = $data['stock'] ?? 0;
+    // 更新後の在庫数を取得
+    $stmt = $pdo->prepare(
+        'SELECT stock
+         FROM items
+         WHERE item_id = :item_id'
+    );
 
-        // 履歴テーブルにインサート
-        $stmt = $pdo->prepare("
-            INSERT INTO histories (item_name, item_price, site_name, status, stock, item_id, created_at)
-            VALUES (:item_name, :item_price, :site_name, :status, :stock, :item_id, CURRENT_TIMESTAMP)
-        ");
-        $stmt->bindParam(':item_name', $item_name);
-        $stmt->bindParam(':item_price', $item_price);
-        $stmt->bindParam(':site_name', $site_name);
-        $stmt->bindParam(':status', $status);
-        $stmt->bindParam(':stock', $stock);
-        $stmt->bindParam(':item_id', $item_id);
-        $stmt->execute();
+    $stmt->execute([
+        ':item_id' => $info['item_id'],
+    ]);
+
+    $stock = $stmt->fetchColumn();
+
+    if ($stock === false) {
+        throw new MailProcessingException('在庫情報を取得できませんでした。');
+    }
+
+    // 操作履歴を登録
+    $stmt = $pdo->prepare(
+        'INSERT INTO histories
+            (item_name, item_price, site_name, status, stock, item_id, created_at)
+         VALUES
+            (:item_name, :item_price, :site_name, :status, :stock, :item_id, CURRENT_TIMESTAMP)'
+    );
+
+    $stmt->execute([
+        ':item_name'  => $info['item_name'],
+        ':item_price' => $info['item_price'],
+        ':site_name'  => SITE_MERCARI,
+        ':status'     => KIND_PURCHASE,
+        ':stock'      => (int) $stock,
+        ':item_id'    => $info['item_id'],
+    ]);
+}
+
+/**
+ * 取引完了処理。
+ */
+function handleComplete(PDO $pdo, array $info): void
+{
+    // 取引中の注文だけを完了状態に変更
+    $stmt = $pdo->prepare(
+        'UPDATE mercaris
+         SET shorikubun = :complete
+         WHERE mid = :mid
+           AND shorikubun = :purchase'
+    );
+
+    $stmt->execute([
+        ':complete' => KIND_COMPLETE,
+        ':mid'      => $info['mid'],
+        ':purchase' => KIND_PURCHASE,
+    ]);
+
+    // 更新件数0は、注文が存在しないか処理済み
+    if ($stmt->rowCount() === 0) {
+        $check = $pdo->prepare(
+            'SELECT shorikubun FROM mercaris WHERE mid = :mid'
+        );
+
+        $check->execute([':mid' => $info['mid']]);
+
+        if ($check->fetchColumn() === false) {
+            throw new MailProcessingException('完了対象の注文が存在しません。');
+        }
+    }
+}
+
+/**
+ * キャンセル処理。
+ *
+ * 注文状態を確認してから在庫を戻す。
+ * すでにキャンセル済みなら何もしない。
+ */
+function handleCancel(PDO $pdo, array $info): void
+{
+    // 注文レコードをロック
+    $stmt = $pdo->prepare(
+        'SELECT item_id, shorikubun
+         FROM mercaris
+         WHERE mid = :mid
+         FOR UPDATE'
+    );
+
+    $stmt->execute([
+        ':mid' => $info['mid'],
+    ]);
+
+    $order = $stmt->fetch(PDO::FETCH_ASSOC);
+
+    if ($order === false) {
+        throw new MailProcessingException('キャンセル対象の注文が存在しません。');
+    }
+
+    // キャンセル済みなら二重処理しない
+    if ((int) $order['shorikubun'] === KIND_CANCEL) {
+        return;
+    }
+
+    // 購入・取引完了以外はキャンセルできない
+    if (!in_array((int) $order['shorikubun'], [
+        KIND_PURCHASE,
+        KIND_COMPLETE,
+    ], true)) {
+        throw new MailProcessingException('注文の状態が不正です。');
+    }
+
+    $itemId = (string) $order['item_id'];
+
+    // 注文状態を変更
+    $stmt = $pdo->prepare(
+        'UPDATE mercaris
+         SET shorikubun = :cancel
+         WHERE mid = :mid'
+    );
+
+    $stmt->execute([
+        ':cancel' => KIND_CANCEL,
+        ':mid'    => $info['mid'],
+    ]);
+
+    // 在庫を戻す
+    $stmt = $pdo->prepare(
+        'UPDATE items
+         SET stock = stock + 1
+         WHERE item_id = :item_id'
+    );
+
+    $stmt->execute([
+        ':item_id' => $itemId,
+    ]);
+
+    if ($stmt->rowCount() !== 1) {
+        throw new MailProcessingException('キャンセル後の在庫復元に失敗しました。');
+    }
+}
+
+/**
+ * メールの種類に応じてDB処理を実行する。
+ */
+function processMail(PDO $pdo, array $info): void
+{
+    $pdo->beginTransaction();
+
+    try {
+        switch ($info['kind']) {
+            case KIND_PURCHASE:
+                handlePurchase($pdo, $info);
+                break;
+
+            case KIND_COMPLETE:
+                handleComplete($pdo, $info);
+                break;
+
+            case KIND_CANCEL:
+                handleCancel($pdo, $info);
+                break;
+
+            default:
+                throw new MailProcessingException('未対応の処理種別です。');
+        }
 
         $pdo->commit();
-    }
 
-} catch (PDOException $e) {
-    $pdo->rollBack();
-    echo "ロールバック";
-    die(mb_convert_encoding($e->getMessage(), 'UTF-8','SJIS-win'));
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+
+        throw $e;
+    }
 }
 
-// DB 切断
-$pdo = null;
-?>
+// ==================================================
+// Main
+// ==================================================
+
+try {
+    // 標準入力からメールを取得
+    $rawMail = file_get_contents('php://stdin');
+
+    if ($rawMail === false || trim($rawMail) === '') {
+        throw new MailProcessingException('受信メールが空です。');
+    }
+
+    // メール解析
+    $structure = parseMail($rawMail);
+
+    // 送信元検証
+    $sender = getSenderAddress($structure);
+
+    if (!isAllowedSender($sender)) {
+        throw new MailProcessingException(
+            '許可されていない送信元です: ' . $sender
+        );
+    }
+
+    // 本文解析
+    $body = extractMailBody($structure);
+    $info = parseBody($body);
+
+    // 入力値検証
+    validateMailInfo($info);
+
+    // DB接続
+    $pdo = db('mercari');
+
+    $pdo->setAttribute(
+        PDO::ATTR_ERRMODE,
+        PDO::ERRMODE_EXCEPTION
+    );
+
+    $pdo->setAttribute(
+        PDO::ATTR_EMULATE_PREPARES,
+        false
+    );
+
+    // DB処理
+    processMail($pdo, $info);
+
+} catch (Throwable $e) {
+
+    error_log(sprintf(
+        '[MercariMailProcessor] %s: %s',
+        get_class($e),
+        $e->getMessage()
+    ));
+}
+
+exit(0);
